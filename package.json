@@ -1,0 +1,22 @@
+{
+  "name": "app111",
+  "version": "1.0.0",
+  "description": "111 — 本地素材管理 + AI 剧情讨论（纯前端 + Capacitor APK）",
+  "private": true,
+  "scripts": {
+    "serve": "npx serve .",
+    "sync:web": "node copy-web.js",
+    "cap:sync": "node copy-web.js && cap sync android",
+    "cap:add:android": "cap add android",
+    "cap:open:android": "cap open android",
+    "build:apk": "node copy-web.js && cap sync android && cap open android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/core": "^6.1.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2",
+    "typescript": "^6.0.3"
+  }
+}

@@ -1,0 +1,15 @@
+node_modules/
+android/app/build/
+android/.gradle/
+android/build/
+android/local.properties
+android/captures/
+*.apk
+*.keystore
+!app-debug.apk
+npm-debug.log*
+.DS_Store
+_c.js
+_s.log
+_t.log
+_srv.log
