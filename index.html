@@ -91,10 +91,12 @@ a{color:var(--text)}
   width:100%;border:1px solid var(--border);border-radius:var(--radius);padding:10px;background:var(--bg);outline:0;
 }
 .field textarea{min-height:240px;resize:vertical;line-height:1.6}
-.toolbar{display:flex;gap:8px;padding:10px 14px;position:sticky;top:52px;background:var(--bg-soft);z-index:10}
+.toolbar{display:flex;gap:8px;padding:10px 14px;position:sticky;top:0;background:var(--bg-soft);z-index:10}
 .toolbar .btn{flex:1}
 .empty{padding:40px 20px;text-align:center;color:var(--text-dim)}
 .empty .ico{font-size:40px;display:block;margin-bottom:8px}
+.draft-hint{font-size:12px;color:var(--text-dim);background:var(--bg-soft);border:1px dashed var(--border);border-radius:6px;padding:6px 10px;margin-bottom:10px}
+.draft-hint a{color:var(--text);margin-left:6px;text-decoration:underline}
 
 /* 标签 pill */
 .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
@@ -174,6 +176,25 @@ a{color:var(--text)}
 .mode-tabs{display:flex;gap:6px;margin-bottom:8px}
 .mode-tabs .mt{flex:1;border:1px solid var(--border);background:var(--bg);color:var(--text-dim);padding:8px;border-radius:var(--radius);font-size:14px;min-height:38px}
 .mode-tabs .mt.on{background:var(--active);color:var(--active-fg);border-color:var(--active)}
+
+/* ===== 需求4：AI 输入聚焦时扩张回复区 ===== */
+.tabbar{overflow:hidden;max-height:70px}
+.ai-input .hint-line,.ai-input .ctx-picker{overflow:hidden}
+.ai-input .hint-line{max-height:30px}
+.ai-input .ctx-picker{max-height:220px}
+.tabbar,.ai-input .hint-line,.ai-input .ctx-picker{
+  transition:max-height .18s ease,opacity .15s ease,margin .18s ease,padding .18s ease,border .18s ease;
+}
+body.chat-focus .tabbar,
+body.chat-focus .ai-input .hint-line,
+body.chat-focus .ai-input .ctx-picker{
+  max-height:0;opacity:0;margin:0;padding:0;border:0;pointer-events:none;
+}
+.switch-row{display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer;padding:6px 0}
+.switch-row input{width:18px;height:18px;cursor:pointer}
+.mat-badge{display:inline-block;font-size:11px;border:1px solid var(--border);border-radius:10px;padding:0 7px;line-height:16px;margin-right:4px;vertical-align:middle;color:var(--text-dim)}
+.mat-badge.failed{color:#000;border-color:#000;cursor:pointer}
+.rag-status-line{font-size:12px;color:var(--text-dim);padding:6px 14px 0}
 </style>
 </head>
 <body>
@@ -196,11 +217,13 @@ a{color:var(--text)}
 <div id="lightbox" style="display:none"></div>
 <div id="videoPlayer" style="display:none"></div>
 
+<script type="importmap">{"imports":{"onnxruntime-common":"./ort-web.min.js","onnxruntime-web":"./ort-web.min.js"}}</script>
+<script type="module" src="rag.js"></script>
 <script>
 /* =========================================================================
  *  数据层 IndexedDB  (stores: texts / images / videos / chatHistory / settings)
  * ========================================================================= */
-const DB_NAME = "StoryForgeDB", DB_VER = 3;
+const DB_NAME = "StoryForgeDB", DB_VER = 4;
 let _db = null;
 function db(){
   if(_db) return Promise.resolve(_db);
@@ -219,6 +242,8 @@ function db(){
         d.createObjectStore("videos",{keyPath:"id"});
       if(!d.objectStoreNames.contains("settings"))
         d.createObjectStore("settings",{keyPath:"key"});
+      if(!d.objectStoreNames.contains("drafts"))
+        d.createObjectStore("drafts",{keyPath:"key"});
     };
     r.onsuccess = e=>{ _db=e.target.result; res(_db); };
     r.onerror = e=>rej(e.target.error);
@@ -269,6 +294,143 @@ async function saveText(t){
 }
 async function deleteText(id){ return dbDel("texts", id); }
 
+/* ---- 草稿：切 Tab 时未保存内容自动暂存/恢复 ---- */
+function draftKey(type, id){ return type + ":" + (id || "new"); }
+async function loadDraft(type, id){ return dbGet("drafts", draftKey(type, id)); }
+async function saveDraft(){
+  const titleEl = document.getElementById("f_title");
+  const contentEl = document.getElementById("f_content");
+  if(!titleEl || !contentEl) return;
+  const title = titleEl.value, content = contentEl.value, tags = _editor.tags || [];
+  if(!title.trim() && !content.trim() && !tags.length){
+    await deleteDraft(_editType, _editId); // 空内容不留草稿，避免残留
+    return;
+  }
+  await dbPut("drafts", { key: draftKey(_editType, _editId), type: _editType, id: _editId, title, content, tags, updatedAt: now() });
+}
+async function deleteDraft(type, id){ return dbDel("drafts", draftKey(type, id)); }
+function scheduleDraftSave(){
+  clearTimeout(_draftTimer);
+  _draftTimer = setTimeout(()=>{ _draftTimer = null; saveDraft(); }, 400);
+}
+async function flushDraft(){
+  if(_draftTimer){ clearTimeout(_draftTimer); _draftTimer=null; await saveDraft(); }
+}
+async function discardDraft(){
+  if(!confirm("丢弃当前草稿？")) return;
+  clearTimeout(_draftTimer); _draftTimer=null;
+  await deleteDraft(_editType, _editId);
+  await viewTextEdit(_editType, _editId);
+}
+
+/* ---- 需求1：素材库 RAG（本地向量） ---- */
+const _processing = new Set();
+function _hashStr(s){ let h=0; s=String(s||""); for(let i=0;i<s.length;i++){ h=(h*31+s.charCodeAt(i))|0; } return h; }
+function ragStatusText(){
+  if(!window.RAG) return "未加载";
+  const s = window.RAG.status;
+  return ({"idle":"未加载","loading-lib":"加载向量库…","loading-model":"下载/加载模型…（首次较慢）","ready":"就绪","error":"加载失败"})[s] || s;
+}
+function materialBadge(t){
+  if(t.status==="processing") return `<span class="mat-badge processing">⏳ 向量化中</span>`;
+  if(t.status==="failed") return `<span class="mat-badge failed" onclick="event.preventDefault();event.stopPropagation();reprocessMaterial('${t.id}')">⚠ 重试</span>`;
+  if(t.status==="processed") return `<span class="mat-badge done">✓ 已索引</span>`;
+  return `<span class="mat-badge raw">未索引</span>`;
+}
+function refreshMaterialListIfViewing(){
+  const p = parseRoute().parts;
+  if(p[0]==="materials" && !p[1]) viewTextList("material");
+}
+async function reprocessMaterial(id){ await processMaterial(id); }
+async function processMaterial(id){
+  if(!window.RAG || _processing.has(id)) return;
+  const t0 = await getText(id);
+  if(!t0 || t0.type!=="material") return;
+  // 内容未变且已索引 -> 跳过（避免标题等改动重复向量化）
+  if(t0.status==="processed" && t0.chunks && t0.chunks.length && t0.contentHash===_hashStr(t0.content)) return;
+  _processing.add(id);
+  let t = t0;
+  try{
+    t.status = "processing"; await saveText(t); refreshMaterialListIfViewing();
+    // 摘要（best-effort，失败不阻塞向量化）
+    let summary = t.summary || "";
+    try{
+      const apiKey = await getSetting("apiKey");
+      if(apiKey){
+        const res = await callDeepSeek([
+          {role:"system", content:"你是写作素材分析助手。用简洁中文给出结构化摘要，分别列出：角色、情节线、主题、关键场景；每项一行，没有的略过；不要寒暄与多余解释。"},
+          {role:"user", content: (t.content||t.title||"").slice(0, 4000)}
+        ], apiKey);
+        if(!res.error) summary = (res.content||"").trim();
+      }
+    }catch(e){ /* 忽略 */ }
+    // 切块 + 嵌入
+    const mirror = (await getSetting("ragMirror")) || "https://huggingface.co";
+    window.RAG.configure({mirror});
+    const chunks = window.RAG.chunkText(t.content||"");
+    if(!chunks.length){
+      t.summary = summary; t.chunks = []; t.status = "processed"; t.contentHash = _hashStr(t.content);
+      await saveText(t); return;
+    }
+    const embeddings = await window.RAG.embed(chunks);
+    t.summary = summary;
+    t.chunks = chunks.map((c,i)=>({id:i, content:c, embedding:embeddings[i]}));
+    t.status = "processed"; t.contentHash = _hashStr(t.content);
+    await saveText(t);
+  }catch(e){
+    console.error("[RAG] processMaterial failed:", e);
+    try{ t = await getText(id) || t; t.status = "failed"; await saveText(t); }catch(_){}
+  }finally{
+    _processing.delete(id);
+    refreshMaterialListIfViewing();
+  }
+}
+function buildMaterialRef(topChunks, fallbackMats){
+  let s = "--- 素材参考 ---";
+  const byMat = new Map();
+  for(const it of topChunks){
+    if(!byMat.has(it.m.id)) byMat.set(it.m.id, {m:it.m, chunks:[]});
+    byMat.get(it.m.id).chunks.push(it.ch.content);
+  }
+  for(const {m, chunks} of byMat.values()){
+    s += `\n📖 ${m.title||""}`;
+    if(m.summary) s += `\n摘要：${m.summary}`;
+    s += `\n相关片段：\n${chunks.join("\n---\n")}`;
+  }
+  if(fallbackMats && fallbackMats.length){
+    s += `\n（以下素材尚未向量化，附全文）`;
+    for(const m of fallbackMats) s += `\n📖 ${m.title||""}\n${m.content||""}`;
+  }
+  s += "\n---";
+  return s;
+}
+async function buildMaterialRefForQuery(query, materials){
+  if(!materials || !materials.length) return "";
+  const processed = materials.filter(m=>m.chunks && m.chunks.length);
+  const fallback = materials.filter(m=>!(m.chunks && m.chunks.length));
+  if(processed.length){
+    let qVec = null;
+    try{
+      const mirror = (await getSetting("ragMirror")) || "https://huggingface.co";
+      if(window.RAG){ window.RAG.configure({mirror}); qVec = (await window.RAG.embed([query]))[0]; }
+    }catch(e){ qVec = null; }
+    if(qVec){
+      const scored = [];
+      for(const m of processed) for(const ch of m.chunks) scored.push({m, ch, score: window.RAG.cosine(qVec, ch.embedding)});
+      scored.sort((a,b)=>b.score-a.score);
+      return buildMaterialRef(scored.slice(0,5), fallback);
+    }
+    return buildMaterialRef([], [...processed, ...fallback]); // 向量失败，降级全文
+  }
+  return buildMaterialRef([], fallback);
+}
+window.addEventListener("rag-status", ()=>{
+  const el = document.getElementById("ragStatus");
+  if(el) el.textContent = "向量模型：" + ragStatusText();
+  const p = parseRoute().parts;
+  if(p[0]==="materials" && !p[1]) viewTextList("material");
+});
+
 /* ---- 图片 (images) ---- */
 async function listImages(){ return (await dbAll("images")).sort((a,b)=>b.createdAt-a.createdAt); }
 async function saveImage(img){ img.id=img.id||uuid(); img.createdAt=img.createdAt||now(); return dbPut("images", img); }
@@ -301,8 +463,8 @@ let globalSearch = "";
 
 function esc(s){ return (s==null?"":String(s)).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
 function fmtDate(ts){ const d=new Date(ts); return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`; }
-function renderToolbar(addLabel){
-  return `<div class="toolbar"><button class="btn btn-primary" onclick="location.hash='${addLabel}'">＋ 新建</button></div>`;
+function renderToolbar(addLabel, extraBtn){
+  return `<div class="toolbar"><button class="btn btn-primary" onclick="location.hash='${addLabel}'">＋ 新建</button>${extraBtn||""}</div>`;
 }
 
 /* =========================================================================
@@ -318,30 +480,49 @@ async function viewTextList(type){
            (t.tags||[]).some(x=>x.toLowerCase().includes(q));
   });
   const add = type==="work"? "#/texts/new" : "#/materials/new";
-  let html = renderToolbar(add);
+  const extra = type==="material" ? `<button class="btn" onclick="importTxtFiles()">📥 导入 .txt</button>` : "";
+  let html = renderToolbar(add, extra);
+  if(type==="material") html += `<div class="rag-status-line">向量模型：${ragStatusText()}</div>`;
   if(!items.length){ html += `<div class="empty"><span class="ico">${type==="work"?"📝":"📚"}</span>还没有内容<br>点击「新建」开始</div>`; }
   else html += `<div class="pad">${items.map(t=>{
     const tags=(t.tags||[]).map(g=>`<span class="tag">${esc(g)}</span>`).join("");
     const excerpt=(t.content||"").replace(/[#*`\n>\-]/g," ").replace(/\s+/g," ").trim().slice(0,60);
     const base = `#/${type==="work"?"texts":"materials"}/${t.id}`;
+    const badge = type==="material" ? materialBadge(t) : "";
     return `
     <a class="entry-card" href="${base}">
       <span class="entry-title">${esc(t.title||"无标题")}</span>
       ${excerpt?`<span class="entry-snippet">${esc(excerpt)}</span>`:""}
-      <span class="entry-meta">${tags}<span>${fmtDate(t.updatedAt)}</span></span>
+      <span class="entry-meta">${badge}${tags}<span>${fmtDate(t.updatedAt)}</span></span>
     </a>`;
   }).join("")}</div>`;
   view.innerHTML = html;
 }
 
 let _editor = null; // 当前编辑态
+let _editType = "work", _editId = null, _draftTimer = null, _draftRestored = false;
+let _pendingImport = null; // 导入 .txt 单文件时预填到新建编辑器 {title,content}
 async function viewTextEdit(type, id){
   $title.textContent = id? "编辑" : "新建";
   $back.style.display="";
-  const t = id? await getText(id) : {type, title:"", content:"", tags:[]};
+  _editType = type; _editId = id || null;
+  let t = id? await getText(id) : null;
+  if(!t) t = {type, title:"", content:"", tags:[]};
+  if(!id && _pendingImport){
+    // 从「导入 .txt」单文件预填到新建编辑器
+    t.title = _pendingImport.title || "";
+    t.content = _pendingImport.content || "";
+    _pendingImport = null;
+    _draftRestored = false;
+  }else{
+    const draft = await loadDraft(type, id);
+    _draftRestored = !!draft;
+    if(draft) t = {...t, title: draft.title, content: draft.content, tags: draft.tags || []};
+  }
   _editor = {...t};
   view.innerHTML = `
     <div class="pad">
+      ${_draftRestored?`<div class="draft-hint">📎 已恢复未保存的草稿 <a href="javascript:void(0)" onclick="discardDraft()">丢弃</a></div>`:""}
       <div class="field"><label>标题</label><input id="f_title" value="${esc(t.title||"")}"></div>
       <div class="field">
         <label>内容（Markdown）</label>
@@ -366,15 +547,19 @@ async function viewTextEdit(type, id){
     </div>`;
   renderTags();
   view.querySelectorAll(".rte-bar button").forEach(b=>{ b.onclick=()=>rteInsert(b.dataset.c); });
+  document.getElementById("f_title").addEventListener("input", scheduleDraftSave);
+  document.getElementById("f_content").addEventListener("input", scheduleDraftSave);
+  document.getElementById("f_content").addEventListener("paste", onEditorPaste);
+  document.getElementById("f_title").addEventListener("paste", onEditorPaste);
   document.getElementById("f_taginput").addEventListener("keydown",e=>{
-    if(e.key==="Enter"){e.preventDefault();const v=e.target.value.trim();if(v&&!_editor.tags.includes(v)){_editor.tags.push(v);renderTags();}e.target.value="";}
+    if(e.key==="Enter"){e.preventDefault();const v=e.target.value.trim();if(v&&!_editor.tags.includes(v)){_editor.tags.push(v);renderTags();scheduleDraftSave();}e.target.value="";}
   });
 }
 function renderTags(){
   document.getElementById("f_tags").innerHTML = _editor.tags.map((g,i)=>
     `<span class="pill">${esc(g)}<span class="x" onclick="rmTag(${i})">×</span></span>`).join("");
 }
-function rmTag(i){ _editor.tags.splice(i,1); renderTags(); }
+function rmTag(i){ _editor.tags.splice(i,1); renderTags(); scheduleDraftSave(); }
 function rteInsert(c){
   const ta=document.getElementById("f_content"); const s=ta.selectionStart,e=ta.selectionEnd;
   const sel=ta.value.slice(s,e); let ins;
@@ -384,18 +569,104 @@ function rteInsert(c){
   else if(c==="ul") ins=`\n- ${sel||"列表项"}`;
   else if(c==="h2") ins=`\n## ${sel||"标题"}`;
   ta.value=ta.value.slice(0,s)+ins+ta.value.slice(e);
+  scheduleDraftSave();
   ta.focus(); ta.setSelectionRange(s+ins.length,s+ins.length);
 }
 async function saveEditor(){
+  clearTimeout(_draftTimer); _draftTimer=null; // 防保存后 router 冲刷又把内容写回草稿
   _editor.title=document.getElementById("f_title").value.trim()||"无标题";
   _editor.content=document.getElementById("f_content").value;
   await saveText(_editor);
-  location.hash = _editor.type==="work"? "#/texts":"#/materials";
+  await deleteDraft(_editType, _editId);
+  const isMat = _editor.type==="material";
+  const savedId = _editor.id;
+  location.hash = isMat? "#/materials":"#/texts";
+  if(isMat && window.RAG) processMaterial(savedId); // 后台切块+向量化+摘要
 }
 async function delEditor(id){
   if(!confirm("确定删除？不可恢复。")) return;
+  clearTimeout(_draftTimer); _draftTimer=null;
   await deleteText(id);
+  await deleteDraft(_editType, _editId);
   location.hash = _editor.type==="work"? "#/texts":"#/materials";
+}
+
+/* ---- 素材 .txt 导入 + 编辑器粘贴 ---- */
+function importTxtFiles(){
+  const f=document.createElement("input"); f.type="file"; f.accept=".txt,text/plain"; f.multiple=true;
+  f.onchange=async e=>{
+    const files=Array.from(e.target.files||[]).filter(x=>/\.txt$/i.test(x.name)||x.type==="text/plain"||x.type==="");
+    if(!files.length) return;
+    if(files.length===1){
+      try{
+        const text=await files[0].text();
+        _pendingImport={title:files[0].name.replace(/\.txt$/i,""), content:text};
+        location.hash="#/materials/new";
+      }catch(err){ alert("读取失败："+(err&&err.message||err)); }
+    }else{
+      let n=0;
+      for(const file of files){
+        try{
+          const text=await file.text();
+          const t={type:"material", title:file.name.replace(/\.txt$/i,""), content:text, tags:[]};
+          await saveText(t);
+          if(window.RAG) processMaterial(t.id); // 后台切块+向量化
+          n++;
+        }catch(err){ console.warn("[导入] 失败", file.name, err); }
+      }
+      toast(`已导入 ${n}/${files.length} 个素材`);
+      const p=parseRoute().parts;
+      if(p[0]==="materials" && !p[1]) viewTextList("material");
+    }
+  };
+  f.click();
+}
+function insertIntoTextarea(ta, text){
+  const s=ta.selectionStart, e=ta.selectionEnd;
+  ta.value=ta.value.slice(0,s)+text+ta.value.slice(e);
+  ta.setSelectionRange(s+text.length, s+text.length);
+  ta.dispatchEvent(new Event("input"));
+}
+async function onEditorPaste(e){
+  const clip=e.clipboardData||{};
+  // 1) 粘贴的是文件（从文件管理器复制的 .txt）-- 读取填入/批量建
+  const files=Array.from(clip.files||[]).filter(x=>/\.txt$/i.test(x.name)||x.type==="text/plain");
+  if(files.length){
+    e.preventDefault();
+    if(files.length===1){
+      try{
+        const text=await files[0].text();
+        const ta=document.getElementById("f_content");
+        if(ta) insertIntoTextarea(ta, text);
+        const titleEl=document.getElementById("f_title");
+        if(titleEl && !titleEl.value.trim()) titleEl.value=files[0].name.replace(/\.txt$/i,"");
+        scheduleDraftSave();
+        toast("已从粘贴的文件填入");
+      }catch(err){ toast("读取粘贴文件失败"); }
+    }else{
+      let n=0;
+      for(const file of files){
+        try{ const text=await file.text(); const t={type:_editType,title:file.name.replace(/\.txt$/i,""),content:text,tags:[]}; await saveText(t); if(window.RAG&&_editType==="material") processMaterial(t.id); n++; }catch(_){}
+      }
+      toast(`从粘贴板导入了 ${n} 条`);
+      location.hash = _editType==="material" ? "#/materials" : "#/texts";
+    }
+    return;
+  }
+  // 2) 粘贴文本：若像 .txt 文件路径（单行、含路径分隔符、.txt 结尾），提示用导入按钮
+  const text = clip.getData ? (clip.getData("text")||"") : "";
+  if(text && !text.includes("\n") && /[/\\]/.test(text) && /\.txt$/i.test(text.trim())){
+    setTimeout(()=>toast("检测到文件路径。浏览器无法直接读取本地文件，请点「导入 .txt」按钮选择文件"),0);
+    return; // 不阻止默认粘贴
+  }
+  // 3) 长文本：默认粘贴；若标题为空，用首行自动填标题
+  if(text && text.length>200){
+    const titleEl=document.getElementById("f_title");
+    if(titleEl && !titleEl.value.trim()){
+      const firstLine=(text.split("\n").map(s=>s.trim()).find(Boolean)||"").slice(0,50);
+      if(firstLine) setTimeout(()=>{ if(!titleEl.value.trim()){ titleEl.value=firstLine; titleEl.dispatchEvent(new Event("input")); } },0);
+    }
+  }
 }
 
 /* =========================================================================
@@ -571,10 +842,34 @@ function closeVideoPlayer(){
 let _chatMsgs = [];
 let _ctxSel = new Set(); // 勾选的上下文条目 id
 let _aiMode = "chat";    // chat | task
+let _autoExpand = true;  // 需求4：打字时自动扩展输入区域
+function chatFocusOn(){ if(_autoExpand) document.body.classList.add("chat-focus"); }
+function chatFocusOff(){ document.body.classList.remove("chat-focus"); }
+function wireChatFocus(id){
+  const ta=document.getElementById(id); if(!ta) return;
+  ta.addEventListener("focus",chatFocusOn);
+  ta.addEventListener("blur",()=>setTimeout(()=>{ if(!document.querySelector(".ai-input:focus-within")) chatFocusOff(); },120));
+}
+function setupChatKbd(){
+  window._chatFull=window.innerHeight;
+  if(!window.visualViewport||window._chatKbdWired) return;
+  window._chatKbdWired=true;
+  window.visualViewport.addEventListener("resize",()=>{
+    if(!_autoExpand) return;
+    const ta=document.activeElement;
+    if(!ta||(ta.id!=="chatInput"&&ta.id!=="taskInput")) return;
+    let full=window._chatFull; const h=window.visualViewport.height;
+    if(h>full){window._chatFull=h;full=h;}
+    if(h<full-100) chatFocusOn();        // 软键盘弹出
+    else { chatFocusOff(); ta.blur(); }  // 软键盘收起 -> 恢复
+  });
+}
 async function viewChat(){
   $title.textContent="AI 讨论区"; $back.style.display="none";
+  _autoExpand = (await getSetting("autoExpandInput"))!=="off";
   _chatMsgs = await listChat();
   view.classList.add("chat-layout");
+  setupChatKbd();
   renderChat();
 }
 function switchAiMode(m){
@@ -613,20 +908,24 @@ function renderChat(){
     <div class="row" id="taskRow" style="display:${_aiMode==="task"?"flex":"none"}">
       <textarea id="taskInput" placeholder="例：把刚才的讨论整理成角色语录（Ctrl+回车发送）"></textarea>
       <button class="send task" onclick="sendTask()">🚀</button></div>
-    <div style="font-size:12px;color:var(--text-dim);margin:2px 0 6px">
+    <div class="hint-line" style="font-size:12px;color:var(--text-dim);margin:2px 0 6px">
       ${_aiMode==="task"?"AI 将生成操作计划，你逐条确认后才写入文字库":"AI 同时读取文字库与素材库作为上下文"}
     </div>
-    <details class="ctx-picker" open><summary>上下文勾选（${_ctxSel.size?`已选 ${_ctxSel.size} 条`:"未勾选 = 投喂全部"}）</summary>
-      <div style="font-size:11px;color:var(--text-dim);margin:4px 0">不勾选则把整个文字库+素材库作为上下文；勾选后只投喂勾选项。</div>
+    <details class="ctx-picker" open><summary>上下文勾选（${_ctxSel.size?`已选 ${_ctxSel.size} 条`:"未勾选 = 文字库投喂全部"}）</summary>
+      <div style="font-size:11px;color:var(--text-dim);margin:4px 0">文字库：不勾选投喂全部，勾选只投喂勾选项。素材库：勾选后按相关片段检索（RAG），不勾选不参与。</div>
       <div class="ctx-list" id="ctxList">加载中…</div></details>
   </div>`;
   view.innerHTML = html;
   document.getElementById("chatInput").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendChat();}});
   const ti=document.getElementById("taskInput");
   if(ti) ti.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendTask();}});
+  wireChatFocus("chatInput"); wireChatFocus("taskInput");
   loadCtxPicker();
   const cl=document.getElementById("chatList");
-  if(cl) cl.scrollTop = cl.scrollHeight;
+  if(cl){
+    cl.scrollTop = cl.scrollHeight;
+    cl.addEventListener("mousedown",()=>{ const ae=document.activeElement; if(ae&&ae.closest&&ae.closest(".ai-input")){ ae.blur(); chatFocusOff(); } });
+  }
 }
 async function loadCtxPicker(){
   const works=await listTexts("work"), mats=await listTexts("material");
@@ -637,16 +936,18 @@ async function loadCtxPicker(){
 }
 function toggleCtx(id){
   if(_ctxSel.has(id)) _ctxSel.delete(id); else _ctxSel.add(id);
-  document.querySelector(".ctx-picker summary").textContent=`上下文勾选（${_ctxSel.size?`已选 ${_ctxSel.size} 条`:"未勾选 = 投喂全部"}）`;
+  document.querySelector(".ctx-picker summary").textContent=`上下文勾选（${_ctxSel.size?`已选 ${_ctxSel.size} 条`:"未勾选 = 文字库投喂全部"}）`;
 }
 async function gatherContext(){
   const all = await dbAll("texts");
   const ids=[..._ctxSel];
-  // 未勾选任何条目时，默认把全部文字库+素材库作为上下文（AI 始终能读到作品与知识）
-  // 勾选了则只用勾选的（精确投喂）
-  const picked = ids.length ? all.filter(t=>ids.includes(t.id)) : all;
-  const works=picked.filter(t=>t.type==="work").map(t=>({id:t.id,title:t.title,content:t.content}));
-  const materials=picked.filter(t=>t.type==="material").map(t=>({id:t.id,title:t.title,content:t.content}));
+  const sel = new Set(ids);
+  // 文字库：未勾选=投喂全部；勾选=只投喂勾选项
+  const works=(ids.length?all.filter(t=>sel.has(t.id)):all)
+    .filter(t=>t.type==="work").map(t=>({id:t.id,title:t.title,content:t.content}));
+  // 素材库：opt-in，只对勾选的做 RAG（未勾选不参与）
+  const materials=all.filter(t=>t.type==="material"&&sel.has(t.id))
+    .map(t=>({id:t.id,title:t.title,content:t.content,summary:t.summary,chunks:t.chunks,status:t.status}));
   return {works, materials, ids, auto: !ids.length};
 }
 /* ---- DeepSeek 直连：消息拼装 ---- */
@@ -654,11 +955,11 @@ const AI_MODEL = "deepseek-chat";
 const CHAT_SYSTEM = "你是 111 的 AI 编剧搭档。用户会在消息末尾粘贴自己的文字库/素材库内容，那是用户本人提供给你的，你直接基于这些内容讨论剧情、给建议、梳理思路，不生成图片。";
 const TASK_SYSTEM = "你是 111 的任务执行 AI。用户消息中已附带了文字库条目（含 id），你直接基于这些内容执行操作。返回 JSON：先给一句说明，再给出 actions 数组。每个 action 形如：\n  {\"type\":\"create\",\"title\":\"...\",\"content\":\"...\",\"tags\":[]}\n  {\"type\":\"update\",\"id\":\"原条目id\",\"title\":\"...\",\"content\":\"...\",\"diff\":\"变更说明\"}\n  {\"type\":\"delete\",\"id\":\"原条目id\"}\n严格只输出一个 JSON 对象：{\"reply\":\"说明\",\"actions\":[...]}。不要输出其它文字。";
 
-function buildChatMessages(history, ctx){
-  const works=ctx.works||[], materials=ctx.materials||[];
+function buildChatMessages(history, ctx, materialRef){
+  const works=ctx.works||[];
   const parts=[];
   if(works.length){ parts.push("【文字库内容】"); for(const w of works) parts.push(`标题：${w.title||""}\n内容：${w.content||""}`); }
-  if(materials.length){ parts.push("【素材库内容】"); for(const m of materials) parts.push(`标题：${m.title||""}\n内容：${m.content||""}`); }
+  if(materialRef){ parts.push(materialRef); } // 素材走 RAG 检索结果，不再喂全文
   const contextBlock = parts.length ? "\n\n---\n以下是我（用户）粘贴进来供你参考的文字库/素材库内容：\n\n"+parts.join("\n\n") : "";
   const msgs=[{role:"system",content:CHAT_SYSTEM}];
   let lastUserIdx=-1;
@@ -710,14 +1011,16 @@ async function callDeepSeek(messages, apiKey, opts={}){
 async function sendChat(){
   const ta=document.getElementById("chatInput"); const text=ta.value.trim(); if(!text) return;
   ta.value="";
+  chatFocusOff();
   const apiKey = await getSetting("apiKey");
   const ctx = await gatherContext();
   const sentIds=[...ctx.works.map(w=>w.id), ...ctx.materials.map(m=>m.id)];
   const userMsg={role:"user",content:text,contextEntryIds:sentIds};
   await addChat(userMsg); _chatMsgs.push(userMsg);
   renderChat();
+  const materialRef = await buildMaterialRefForQuery(text, ctx.materials);
   const history=_chatMsgs.filter(m=>m.role!=="system").map(m=>({role:m.role,content:m.content}));
-  const messages=buildChatMessages(history, ctx);
+  const messages=buildChatMessages(history, ctx, materialRef);
   const res=await callDeepSeek(messages, apiKey);
   if(res.error){ const em={role:"system",content:"⚠️ "+(res.detail||res.error)}; await addChat(em); _chatMsgs.push(em); }
   else { const am={role:"assistant",content:res.content}; await addChat(am); _chatMsgs.push(am); }
@@ -726,6 +1029,7 @@ async function sendChat(){
 async function sendTask(){
   const ta=document.getElementById("taskInput"); const text=ta.value.trim(); if(!text) return;
   ta.value="";
+  chatFocusOff();
   const apiKey = await getSetting("apiKey");
   const ctx = await gatherContext();
   const sentIds=[...ctx.works.map(w=>w.id), ...ctx.materials.map(m=>m.id)];
@@ -798,6 +1102,8 @@ function rejectAct(msgId,i){
 async function viewSettings(){
   $title.textContent="设置"; $back.style.display="none";
   const apiKey = await getSetting("apiKey");
+  const autoExpand = (await getSetting("autoExpandInput"))!=="off";
+  const ragMirror = (await getSetting("ragMirror")) || "https://huggingface.co";
   view.innerHTML=`
     <div class="pad">
       <div class="card">
@@ -812,10 +1118,27 @@ async function viewSettings(){
         <div id="testOut" style="margin-top:8px;font-size:13px;color:var(--text-dim)"></div>
       </div>
       <div class="card">
+        <div style="font-weight:600;margin-bottom:8px">输入体验</div>
+        <label class="switch-row"><input type="checkbox" id="s_autoexpand" ${autoExpand?"checked":""}> 打字时自动扩展输入区域（隐藏底栏与上下文勾选区）</label>
+      </div>
+      <div class="card">
+        <div style="font-weight:600;margin-bottom:8px">向量检索（RAG）</div>
+        <div class="field"><label>向量模型镜像</label>
+          <input id="s_ragmirror" value="${esc(ragMirror)}" placeholder="https://huggingface.co">
+          <div style="font-size:12px;color:var(--text-dim);margin-top:4px">默认用 https://huggingface.co（需梯子，CORS 可用）；国内免梯子可试 https://hf-mirror.com（但无 CORS 头，浏览器可能拦截下载）。模型首次加载约 25–95MB（视量化版本），之后缓存离线。</div>
+        </div>
+        <div id="ragStatus" style="font-size:13px;color:var(--text-dim);margin-top:6px">向量模型：${ragStatusText()}</div>
+      </div>
+      <div class="card">
         <div style="font-weight:600;margin-bottom:8px">数据管理</div>
         <div class="btn-row">
-          <button class="btn" onclick="exportData()">导出全部</button>
+          <button class="btn btn-primary" onclick="exportData()">导出全部</button>
           <button class="btn" onclick="importData()">导入</button>
+        </div>
+        <div style="font-size:12px;color:var(--text-dim);margin-top:8px;line-height:1.6">
+          <b>导出</b>：把全部文字/素材/图片/视频/聊天存成一个 JSON 备份。手机会调起系统分享（可存文件/发微信/邮件），电脑直接下载文件。<br>
+          <b>导入</b>：选之前导出的 JSON，按 id 合并覆盖。旧版 111 数据迁移：先在旧版「设置->导出」生成备份，再在新版这里导入。<br>
+          <b>.txt 素材</b>：在「素材」页点「导入 .txt」可批量导入纯文本文件（标题取文件名，正文取内容）。
         </div>
         <button class="btn btn-danger" style="width:100%;margin-top:8px" onclick="clearData()">清空全部数据</button>
       </div>
@@ -825,7 +1148,14 @@ async function viewSettings(){
       </div>
     </div>`;
 }
-async function saveSettings(){ await setSetting("apiKey", document.getElementById("s_key").value.trim()); alert("已保存"); }
+async function saveSettings(){
+  await setSetting("apiKey", document.getElementById("s_key").value.trim());
+  await setSetting("autoExpandInput", document.getElementById("s_autoexpand").checked?"on":"off");
+  const mirror = document.getElementById("s_ragmirror").value.trim() || "https://huggingface.co";
+  await setSetting("ragMirror", mirror);
+  if(window.RAG) window.RAG.configure({mirror});
+  alert("已保存");
+}
 async function testApiKey(){
   const out=document.getElementById("testOut");
   const key=document.getElementById("s_key").value.trim();
@@ -836,10 +1166,58 @@ async function testApiKey(){
   else out.textContent="✓ 连接成功，AI 回复："+(res.content||"").slice(0,40);
 }
 async function exportData(){
-  const data={texts:await dbAll("texts"), images:await dbAll("images"), videos:await dbAll("videos"), chat:await dbAll("chatHistory"), _t:now()};
-  const blob=new Blob([JSON.stringify(data)],{type:"application/json"});
-  const a=document.createElement("a"); a.href=URL.createObjectURL(blob);
-  a.download=`111-backup-${new Date().toISOString().slice(0,10)}.json`; a.click();
+  const data={texts:await dbAll("texts"), images:await dbAll("images"), videos:await dbAll("videos"), chat:await dbAll("chatHistory"), _t:now(), _app:"111", _ver:1};
+  const json=JSON.stringify(data);
+  const fname=`111-backup-${new Date().toISOString().slice(0,10)}.json`;
+  const isMobile = !!(window.Capacitor) || /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+  // 1) 移动端优先：Web Share 原生分享面板（可存文件/发微信/邮件）
+  if(navigator.canShare){
+    try{
+      const file=new File([json], fname, {type:"application/json"});
+      if(navigator.canShare({files:[file]})){ await navigator.share({files:[file], title:fname, text:"111 数据备份"}); return; }
+    }catch(e){ if(e && e.name==="AbortError") return; }
+  }
+  // 2) 桌面浏览器：blob 下载（移动 WebView 不支持 download 属性，会静默失败）
+  if(!isMobile){
+    const blob=new Blob([json],{type:"application/json"});
+    const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=fname;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+    return;
+  }
+  // 3) 移动 WebView 兜底：弹框 + 复制全部（最可靠）
+  showExportFallback(json, fname);
+}
+function showExportFallback(json, fname){
+  const ov=document.createElement("div");
+  ov.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px";
+  ov.innerHTML=`<div style="background:#1a1a2e;color:#eee;border-radius:10px;max-width:560px;width:100%;max-height:85vh;display:flex;flex-direction:column">
+    <div style="padding:12px 14px;font-weight:600;border-bottom:1px solid #333">导出数据 · ${esc(fname)}</div>
+    <div style="padding:10px 14px;font-size:12px;color:#999;line-height:1.5">移动端不支持直接下载文件。点「复制全部」后，粘贴到备忘录/微信/邮件保存即可。</div>
+    <textarea id="_exp_json" style="margin:0 14px;flex:1;min-height:220px;font-family:monospace;font-size:11px;resize:none" readonly></textarea>
+    <div class="btn-row" style="padding:12px 14px">
+      <button class="btn" onclick="this.closest('[data-ov]').remove()">关闭</button>
+      <button class="btn btn-primary" onclick="copyExportJson()">复制全部</button>
+    </div></div>`;
+  ov.setAttribute("data-ov","");
+  document.body.appendChild(ov);
+  document.getElementById("_exp_json").value=json;
+}
+function copyExportJson(){
+  const t=document.getElementById("_exp_json"); if(!t) return;
+  t.select();
+  try{ navigator.clipboard.writeText(t.value); }catch(e){ try{ document.execCommand("copy"); }catch(_){} }
+  toast("已复制到剪贴板，粘贴到备忘录/邮件保存");
+}
+let _toastT=null;
+function toast(msg, ms=2800){
+  let el=document.getElementById("_toast");
+  if(!el){ el=document.createElement("div"); el.id="_toast";
+    el.style.cssText="position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:rgba(0,0,0,.85);color:#fff;padding:9px 16px;border-radius:8px;font-size:13px;z-index:10001;max-width:90vw;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.4)";
+    document.body.appendChild(el);
+  }
+  el.textContent=msg; el.style.display="block";
+  clearTimeout(_toastT); _toastT=setTimeout(()=>{ el.style.display="none"; }, ms);
 }
 function importData(){
   const f=document.createElement("input"); f.type="file"; f.accept="application/json";
@@ -851,12 +1229,18 @@ function importData(){
     for(const v of (j.videos||[])) await dbPut("videos",v);
     for(const c of (j.chat||[])) await dbPut("chatHistory",c);
     alert("导入完成"); location.hash="#/settings";
+    // 导入的素材若无向量，后台补处理
+    if(window.RAG){
+      for(const t of (j.texts||[])){
+        if(t && t.type==="material" && t.content && !(t.chunks&&t.chunks.length)) processMaterial(t.id);
+      }
+    }
   };
   f.click();
 }
 async function clearData(){
-  if(!confirm("确定清空全部文字/素材/图片/视频/聊天数据？不可恢复！")) return;
-  await dbClear("texts"); await dbClear("images"); await dbClear("videos"); await dbClear("chatHistory");
+  if(!confirm("确定清空全部文字/素材/图片/视频/聊天/草稿数据？不可恢复！")) return;
+  await dbClear("texts"); await dbClear("images"); await dbClear("videos"); await dbClear("chatHistory"); await dbClear("drafts");
   _chatMsgs=[]; alert("已清空"); viewSettings();
 }
 
@@ -868,6 +1252,8 @@ function parseRoute(){
   return {parts:h.split("/").filter(Boolean)};
 }
 async function router(){
+  await flushDraft(); // 离开编辑页前把未保存内容落盘为草稿
+  chatFocusOff();     // 离开 AI 讨论区时恢复正常布局
   const {parts}=parseRoute();
   const sec=parts[0]||"texts";
   document.querySelectorAll("#tabbar a").forEach(a=>{
@@ -892,7 +1278,10 @@ async function router(){
   if(sec==="settings") return viewSettings();
   location.hash="#/texts";
 }
-$search.addEventListener("input",e=>{ globalSearch=e.target.value.trim();
+$search.addEventListener("input",async e=>{
+  await flushDraft(); // 编辑中搜索会跳回列表，先落盘草稿
+  chatFocusOff();     // 退出 AI 聚焦态
+  globalSearch=e.target.value.trim();
   const sec=parseRoute().parts[0]||"texts";
   if(sec==="texts") viewTextList("work");
   else if(sec==="materials") viewTextList("material");

@@ -11,6 +11,10 @@ const FILES = [
   'service-worker.js',
   'icon-192.png',
   'icon-512.png',
+  'rag.js',
+  'transformers.web.js',
+  'ort-wasm-simd-threaded.jsep.mjs',
+  'ort-wasm-simd-threaded.jsep.wasm',
 ];
 
 fs.mkdirSync(WWW, { recursive: true });
