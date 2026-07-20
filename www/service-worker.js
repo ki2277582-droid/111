@@ -1,5 +1,5 @@
 // 111 — Service Worker：离线缓存核心资源
-const CACHE = '111-v1';
+const CACHE = '111-v2';
 const ASSETS = [
   './',
   './index.html',

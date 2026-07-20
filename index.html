@@ -1138,7 +1138,11 @@ async function viewSettings(){
         <div style="font-size:12px;color:var(--text-dim);margin-top:8px;line-height:1.6">
           <b>导出</b>：把全部文字/素材/图片/视频/聊天存成一个 JSON 备份。手机会调起系统分享（可存文件/发微信/邮件），电脑直接下载文件。<br>
           <b>导入</b>：选之前导出的 JSON，按 id 合并覆盖。旧版 111 数据迁移：先在旧版「设置->导出」生成备份，再在新版这里导入。<br>
-          <b>.txt 素材</b>：在「素材」页点「导入 .txt」可批量导入纯文本文件（标题取文件名，正文取内容）。
+          <b>.txt 素材</b>：在「素材」页点「导入 .txt」可批量导入纯文本文件（标题取文件名，正文取内容）。<br>
+          <b>换机/升级迁移</b>：<br>
+          • 同包名覆盖安装（直接升级）：数据自动保留，不用导出导入。<br>
+          • 卸载旧版再装新版：旧 App 已删、数据随之清除，导出导入也救不回（必须在卸载前先导出）。<br>
+          • 换设备：旧设备先「导出全部」生成 JSON，传到新设备再「导入」。
         </div>
         <button class="btn btn-danger" style="width:100%;margin-top:8px" onclick="clearData()">清空全部数据</button>
       </div>

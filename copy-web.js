@@ -13,6 +13,7 @@ const FILES = [
   'icon-512.png',
   'rag.js',
   'transformers.web.js',
+  'ort-web.min.js',
   'ort-wasm-simd-threaded.jsep.mjs',
   'ort-wasm-simd-threaded.jsep.wasm',
 ];
