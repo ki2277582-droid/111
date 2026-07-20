@@ -11,6 +11,10 @@ on:
       - 'capacitor.config.ts'
       - 'package.json'
       - 'copy-web.js'
+      - 'rag.js'
+      - 'transformers.web.js'
+      - 'ort-web.min.js'
+      - 'ort-wasm-simd-threaded.jsep.*'
       - 'android/**'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
