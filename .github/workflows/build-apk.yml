@@ -10,6 +10,8 @@ on:
       - 'icon-*.png'
       - 'capacitor.config.ts'
       - 'package.json'
+      - 'copy-web.js'
+      - 'android/**'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
@@ -48,6 +50,8 @@ jobs:
 
       - name: Build debug APK
         working-directory: android
+        # debug 用 android/debug.keystore 固定签名（gradle signingConfigs.debug），
+        # 本地与 CI 共用同一把密钥，覆盖安装不再签名冲突
         run: ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK

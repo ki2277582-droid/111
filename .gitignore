@@ -6,6 +6,7 @@ android/local.properties
 android/captures/
 *.apk
 *.keystore
+!android/debug.keystore
 !app-debug.apk
 npm-debug.log*
 .DS_Store
